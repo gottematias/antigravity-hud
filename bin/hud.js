@@ -134,10 +134,48 @@ const ACTIVE_STATES = new Set([
   'running',
   'tool',
   'compacting',
-  'authenticating'
+  'authenticating',
+  'generating',
+  'responding',
+  'processing',
+  'busy',
+  'loading',
+  'planning',
+  'in_progress',
+  'active',
+  'subagent',
+  'subagents'
 ]);
 
+const ACTIVE_STATE_PREFIX = /^(working|thinking|streaming|executing|running|tool|generating|responding|processing|compacting|authenticating)/;
+
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+const QUOTA_5H_WINDOW_MS = 5 * 60 * 60 * 1000;
+const QUOTA_WEEKLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+function normalizeAgentState(rawState) {
+  return String(rawState || 'idle').toLowerCase().trim();
+}
+
+function countActiveSubagents(data) {
+  if (!data || !data.subagents || typeof data.subagents !== 'object') return 0;
+  return Object.keys(data.subagents).length;
+}
+
+function isAgentActive(normalizedState, data) {
+  if (ACTIVE_STATES.has(normalizedState) || ACTIVE_STATE_PREFIX.test(normalizedState)) {
+    return true;
+  }
+  return countActiveSubagents(data) > 0;
+}
+
+function hasExplicitSessionId(data) {
+  for (const candidate of [data?.session_id, data?.conversation_id]) {
+    if (typeof candidate === 'string' && candidate.trim()) return true;
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return true;
+  }
+  return false;
+}
 
 function resolveSessionKey(data) {
   for (const candidate of [data.session_id, data.conversation_id, data.workspace]) {
@@ -165,39 +203,93 @@ function getSessionStatePath(customPath) {
   return path.join(os.tmpdir(), 'antigravity-hud-session.json');
 }
 
+function ensureStateShape(rawState) {
+  const state = rawState && typeof rawState === 'object' ? rawState : {};
+  if (!state.sessions || typeof state.sessions !== 'object') state.sessions = {};
+  if (!state.quotas || typeof state.quotas !== 'object') state.quotas = {};
+  return state;
+}
+
+function readStateFile(stateFilePath) {
+  if (!stateFilePath || !fs.existsSync(stateFilePath)) {
+    return ensureStateShape({});
+  }
+  try {
+    const raw = fs.readFileSync(stateFilePath, 'utf8');
+    return ensureStateShape(JSON.parse(raw));
+  } catch (_) {
+    return ensureStateShape({});
+  }
+}
+
+function persistHudState(stateFilePath, sessionUpdates, quotaUpdates, now) {
+  if (!stateFilePath) return;
+  // Re-read latest state before writing so concurrent sessions do not clobber each other
+  const diskState = readStateFile(stateFilePath);
+
+  if (sessionUpdates) {
+    Object.assign(diskState.sessions, sessionUpdates);
+  }
+  if (quotaUpdates) {
+    for (const [acctKey, acctQuotas] of Object.entries(quotaUpdates)) {
+      diskState.quotas[acctKey] = { ...(diskState.quotas[acctKey] || {}), ...acctQuotas };
+    }
+  }
+
+  for (const k of Object.keys(diskState.sessions)) {
+    if (now - (diskState.sessions[k]?.lastTick || 0) > 24 * 60 * 60 * 1000) {
+      delete diskState.sessions[k];
+    }
+  }
+  for (const k of Object.keys(diskState.quotas)) {
+    const entry = diskState.quotas[k];
+    const newest = Math.max(entry?.h5?.updatedAt || 0, entry?.weekly?.updatedAt || 0);
+    if (newest > 0 && now - newest > QUOTA_WEEKLY_WINDOW_MS) {
+      delete diskState.quotas[k];
+    }
+  }
+
+  const tmpPath = `${stateFilePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(diskState), 'utf8');
+    fs.renameSync(tmpPath, stateFilePath);
+  } catch (_) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      fs.writeFileSync(stateFilePath, JSON.stringify(diskState), 'utf8');
+    } catch (_) {}
+  }
+}
+
 /**
  * Resolves session duration and activity timers using lightweight persistent state.
  */
 function resolveSessionTiming(data, options = {}) {
   const now = typeof options.now === 'number' ? options.now : Date.now();
   const stateFilePath = getSessionStatePath(options.stateFile);
-  const normalizedState = (data.agent_state || 'idle').toLowerCase().trim();
-  const isActive = ACTIVE_STATES.has(normalizedState);
-  const currentTokens = Number(data.context_window?.total_input_tokens || data.tokens?.input || 0);
+  const normalizedState = normalizeAgentState(data.agent_state ?? data.state);
+  const isActive = isAgentActive(normalizedState, data);
+  const currentTokens = firstNumber(
+    data.context_window?.total_input_tokens,
+    data.tokens?.input,
+    data.token_usage?.input,
+    data.context_window?.current
+  );
+  const currentOutputTokens = firstNumber(
+    data.context_window?.total_output_tokens,
+    data.tokens?.output,
+    data.token_usage?.output
+  );
 
-  let allStates = { sessions: {} };
-  if (options.sessionState && typeof options.sessionState === 'object') {
-    allStates = options.sessionState;
-    if (!allStates.sessions) allStates.sessions = {};
-  } else if (stateFilePath && fs.existsSync(stateFilePath)) {
-    try {
-      const raw = fs.readFileSync(stateFilePath, 'utf8');
-      allStates = JSON.parse(raw) || { sessions: {} };
-      if (!allStates.sessions || typeof allStates.sessions !== 'object') {
-        allStates.sessions = {};
-      }
-    } catch (_) {
-      allStates = { sessions: {} };
-    }
-  }
+  const useExternalState = Boolean(options.sessionState && typeof options.sessionState === 'object');
+  const allStates = useExternalState
+    ? ensureStateShape(options.sessionState)
+    : (options._hudState ? ensureStateShape(options._hudState) : readStateFile(stateFilePath));
 
   const sessionKey = resolveSessionKey(data);
   let entry = allStates.sessions[sessionKey];
 
-  const hasExplicitId = Boolean(
-    (typeof data.session_id === 'string' && data.session_id.trim()) ||
-    (typeof data.conversation_id === 'string' && data.conversation_id.trim())
-  );
+  const hasExplicitId = hasExplicitSessionId(data);
   const isExpired = entry && !hasExplicitId && (now - entry.lastTick > SESSION_TIMEOUT_MS);
   const isTokenReset = entry && !hasExplicitId && entry.lastTokens > 20000 && currentTokens > 0 && currentTokens < 5000;
 
@@ -210,11 +302,14 @@ function resolveSessionTiming(data, options = {}) {
       totalActiveMs: 0,
       hasActiveTurns: isActive,
       lastTick: now,
-      lastTokens: currentTokens
+      lastTokens: currentTokens,
+      lastOutputTokens: currentOutputTokens
     };
   } else {
-    const wasActive = ACTIVE_STATES.has(entry.lastState);
+    const wasActive = isAgentActive(normalizeAgentState(entry.lastState), null) || Boolean(entry.wasSubagentActive);
     const delta = Math.max(0, now - (entry.lastTick || now));
+    const hasTokenProgress = currentTokens > (entry.lastTokens || 0) || currentOutputTokens > (entry.lastOutputTokens || 0);
+
     if (wasActive) {
       entry.totalActiveMs = (entry.totalActiveMs || 0) + delta;
       entry.hasActiveTurns = true;
@@ -227,29 +322,26 @@ function resolveSessionTiming(data, options = {}) {
       entry.lastActiveTime = now;
       entry.hasActiveTurns = true;
     } else {
-      if (wasActive) {
+      if (wasActive || hasTokenProgress) {
         entry.lastActiveTime = now;
+      }
+      if (hasTokenProgress) {
+        entry.hasActiveTurns = true;
       }
       entry.turnStartTime = null;
     }
 
     entry.lastState = normalizedState;
+    entry.wasSubagentActive = countActiveSubagents(data) > 0;
     entry.lastTick = now;
     entry.lastTokens = currentTokens;
+    entry.lastOutputTokens = currentOutputTokens;
   }
 
   allStates.sessions[sessionKey] = entry;
 
-  for (const k of Object.keys(allStates.sessions)) {
-    if (now - allStates.sessions[k].lastTick > 24 * 60 * 60 * 1000) {
-      delete allStates.sessions[k];
-    }
-  }
-
-  if (options.persist !== false && stateFilePath && !options.sessionState) {
-    try {
-      fs.writeFileSync(stateFilePath, JSON.stringify(allStates), 'utf8');
-    } catch (_) {}
+  if (options.persist !== false && !useExternalState && !options._deferPersist) {
+    persistHudState(stateFilePath, { [sessionKey]: entry }, null, now);
   }
 
   const sessionElapsedSec = Math.max(0, Math.floor((now - entry.sessionStartTime) / 1000));
@@ -268,6 +360,125 @@ function resolveSessionTiming(data, options = {}) {
     activeWorkElapsedSec,
     hasActiveTurns
   };
+}
+
+function parseFiniteNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function findQuotaBucket(quotas, preferredKeys, fallbackPattern) {
+  if (!quotas || typeof quotas !== 'object') return null;
+  for (const key of preferredKeys) {
+    if (quotas[key] && typeof quotas[key] === 'object') return quotas[key];
+  }
+  const matchedKey = Object.keys(quotas).find((key) => fallbackPattern.test(key) && quotas[key] && typeof quotas[key] === 'object');
+  return matchedKey ? quotas[matchedKey] : null;
+}
+
+function extractRemainingFraction(bucket) {
+  const direct = parseFiniteNumber(bucket.remaining_fraction ?? bucket.remainingFraction);
+  if (direct !== null) return Math.max(0, Math.min(1, direct));
+
+  const usedFrac = parseFiniteNumber(bucket.used_fraction ?? bucket.usedFraction);
+  if (usedFrac !== null) return Math.max(0, Math.min(1, 1 - usedFrac));
+
+  const usedPct = parseFiniteNumber(bucket.used_percentage ?? bucket.usedPercentage);
+  if (usedPct !== null) return Math.max(0, Math.min(1, 1 - usedPct / 100));
+
+  return null;
+}
+
+function extractResetSeconds(bucket, now) {
+  const direct = parseFiniteNumber(bucket.reset_in_seconds ?? bucket.resetInSeconds);
+  if (direct !== null) return Math.max(0, direct);
+
+  const resetRaw = bucket.reset_at ?? bucket.resetAt ?? bucket.reset_time ?? bucket.resetTime ?? bucket.resets_at;
+  if (resetRaw !== null && resetRaw !== undefined && resetRaw !== '') {
+    let targetMs = null;
+    if (typeof resetRaw === 'number' && Number.isFinite(resetRaw)) {
+      targetMs = resetRaw > 1e12 ? resetRaw : resetRaw * 1000;
+    } else if (typeof resetRaw === 'string') {
+      const numeric = parseFiniteNumber(resetRaw);
+      if (numeric !== null) {
+        targetMs = numeric > 1e12 ? numeric : numeric * 1000;
+      } else {
+        const parsed = Date.parse(resetRaw);
+        if (Number.isFinite(parsed)) targetMs = parsed;
+      }
+    }
+    if (targetMs !== null) {
+      return Math.max(0, Math.floor((targetMs - now) / 1000));
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a quota window (5h or weekly) with resilient fallback to cached countdowns
+ * across transient ticks where Antigravity CLI omits quota or reset fields.
+ */
+function resolveQuotaWindow(quotas, preferredKeys, fallbackPattern, cachedWindow, windowMaxMs, now) {
+  const bucket = findQuotaBucket(quotas, preferredKeys, fallbackPattern);
+  const hasValidCache = Boolean(
+    cachedWindow
+    && typeof cachedWindow.updatedAt === 'number'
+    && (now - cachedWindow.updatedAt < windowMaxMs)
+    && (!cachedWindow.resetAtMs || cachedWindow.resetAtMs > now)
+  );
+
+  if (bucket) {
+    let remainingFraction = extractRemainingFraction(bucket);
+    if (remainingFraction === null && hasValidCache) {
+      remainingFraction = cachedWindow.remainingFraction ?? null;
+    }
+
+    const resetSeconds = extractResetSeconds(bucket, now);
+    if (resetSeconds !== null && resetSeconds > 0) {
+      const nextCache = {
+        remainingFraction,
+        resetAtMs: now + resetSeconds * 1000,
+        updatedAt: now
+      };
+      return { remainingFraction, resetSeconds, nextCache };
+    }
+
+    // Explicit reset to 0% used clears any prior countdown
+    if (remainingFraction !== null && remainingFraction >= 1) {
+      const nextCache = { remainingFraction: 1, resetAtMs: null, updatedAt: now };
+      return { remainingFraction: 1, resetSeconds: 0, nextCache };
+    }
+
+    // Active usage with missing/zero reset_in_seconds falls back to cached reset timestamp
+    if (hasValidCache && cachedWindow.resetAtMs && cachedWindow.resetAtMs > now) {
+      const fallbackSeconds = Math.max(1, Math.floor((cachedWindow.resetAtMs - now) / 1000));
+      const nextCache = {
+        remainingFraction,
+        resetAtMs: cachedWindow.resetAtMs,
+        updatedAt: now
+      };
+      return { remainingFraction, resetSeconds: fallbackSeconds, nextCache };
+    }
+
+    const nextCache = remainingFraction !== null
+      ? { remainingFraction, resetAtMs: null, updatedAt: now }
+      : cachedWindow || null;
+    return { remainingFraction, resetSeconds: resetSeconds || 0, nextCache };
+  }
+
+  if (hasValidCache) {
+    const fallbackSeconds = cachedWindow.resetAtMs && cachedWindow.resetAtMs > now
+      ? Math.max(0, Math.floor((cachedWindow.resetAtMs - now) / 1000))
+      : 0;
+    return {
+      remainingFraction: cachedWindow.remainingFraction ?? null,
+      resetSeconds: fallbackSeconds,
+      nextCache: cachedWindow
+    };
+  }
+
+  return { remainingFraction: null, resetSeconds: 0, nextCache: null };
 }
 
 /**
@@ -332,8 +543,15 @@ function render(data, options = {}) {
   const W2 = isNarrow ? 32 : 38;
   const W3 = isNarrow ? 28 : 34;
 
+  const now = typeof options.now === 'number' ? options.now : Date.now();
+  const stateFilePath = getSessionStatePath(options.stateFile);
+  const useExternalState = Boolean(options.sessionState && typeof options.sessionState === 'object');
+  const hudState = useExternalState
+    ? ensureStateShape(options.sessionState)
+    : readStateFile(stateFilePath);
+
   // --- RESOLVE SESSION TIMING ---
-  const timing = resolveSessionTiming(data, options);
+  const timing = resolveSessionTiming(data, { ...options, now, _hudState: hudState, _deferPersist: true });
 
   // --- LINE 1: IDENTITY, ENGINE & STATUS/TIME ---
   const account = resolveAccount(data);
@@ -359,8 +577,8 @@ function render(data, options = {}) {
     authenticating: `${YELLOW}🔑 AUTH${RESET}`,
     error: `${RED}❌ ERROR${RESET}`
   };
-  const normalizedState = (data.agent_state || 'idle').toLowerCase().trim();
-  const rawAgentState = stateMap[normalizedState] || `${GRAY}● ${(data.agent_state || 'IDLE').toUpperCase()}${RESET}`;
+  const normalizedState = normalizeAgentState(data.agent_state ?? data.state);
+  const rawAgentState = stateMap[normalizedState] || `${GRAY}● ${String(data.agent_state ?? data.state ?? 'IDLE').toUpperCase()}${RESET}`;
 
   const turnLabel = timing.isActive && timing.turnElapsedSec > 0
     ? ` ${GRAY}(${formatElapsedDuration(timing.turnElapsedSec)})${RESET}`
@@ -442,13 +660,20 @@ function render(data, options = {}) {
   const segContext = `${CYAN}Ctx:${RESET} ${curTokFormatted}/${limTokFormatted} (${pctCtxFormatted}) [${makeBar(ctxPct, barLen)}]`;
 
   const quotas = data.quota || {};
-  const q5h = quotas['gemini-5h'] || quotas['3p-5h'] || null;
-  const qWeek = quotas['gemini-weekly'] || quotas['3p-weekly'] || null;
+  const accountKey = account || 'default';
+  const cachedAccountQuotas = hudState.quotas[accountKey] || {};
 
   // 5-Hour Window Segment
-  const has5h = q5h && typeof q5h.remaining_fraction === 'number';
-  const used5h = has5h ? Math.round((1 - q5h.remaining_fraction) * 100) : 0;
-  const reset5h = has5h ? formatResetDuration(q5h.reset_in_seconds) : '';
+  const q5hWin = resolveQuotaWindow(
+    quotas,
+    ['gemini-5h', '3p-5h'],
+    /5h/i,
+    cachedAccountQuotas.h5 || null,
+    QUOTA_5H_WINDOW_MS,
+    now
+  );
+  const used5h = q5hWin.remainingFraction !== null ? Math.round((1 - q5hWin.remainingFraction) * 100) : 0;
+  const reset5h = formatResetDuration(q5hWin.resetSeconds);
   const used5hStr = `${String(used5h).padStart(3)}%`;
   const resetLabel5h = reset5h
     ? ` ${GRAY}↻ ${reset5h.padStart(7)}${RESET}`
@@ -456,14 +681,38 @@ function render(data, options = {}) {
   const seg5h = `${CYAN}5h:${RESET} ${used5hStr} [${makeBar(used5h, barLen)}]${resetLabel5h}`;
 
   // Weekly Window Segment
-  const hasWeek = qWeek && typeof qWeek.remaining_fraction === 'number';
-  const usedW = hasWeek ? Math.round((1 - qWeek.remaining_fraction) * 100) : 0;
-  const resetW = hasWeek ? formatResetDuration(qWeek.reset_in_seconds) : '';
+  const qWeekWin = resolveQuotaWindow(
+    quotas,
+    ['gemini-weekly', '3p-weekly'],
+    /weekly/i,
+    cachedAccountQuotas.weekly || null,
+    QUOTA_WEEKLY_WINDOW_MS,
+    now
+  );
+  const usedW = qWeekWin.remainingFraction !== null ? Math.round((1 - qWeekWin.remainingFraction) * 100) : 0;
+  const resetW = formatResetDuration(qWeekWin.resetSeconds);
   const usedWStr = `${String(usedW).padStart(3)}%`;
   const resetLabelW = resetW
     ? ` ${GRAY}↻ ${resetW.padStart(7)}${RESET}`
     : '';
   const segWeek = `${CYAN}Wk:${RESET} ${usedWStr} [${makeBar(usedW, barLen, 85, 95)}]${resetLabelW}`;
+
+  const nextAccountQuotas = {};
+  if (q5hWin.nextCache) nextAccountQuotas.h5 = q5hWin.nextCache;
+  if (qWeekWin.nextCache) nextAccountQuotas.weekly = qWeekWin.nextCache;
+  if (Object.keys(nextAccountQuotas).length > 0) {
+    hudState.quotas[accountKey] = { ...cachedAccountQuotas, ...nextAccountQuotas };
+  }
+
+  if (options.persist !== false && !useExternalState) {
+    const sessionKey = resolveSessionKey(data);
+    persistHudState(
+      stateFilePath,
+      { [sessionKey]: hudState.sessions[sessionKey] },
+      Object.keys(nextAccountQuotas).length > 0 ? { [accountKey]: nextAccountQuotas } : null,
+      now
+    );
+  }
 
   const l3_c1 = padVisible(segContext, W1);
   const l3_c2 = padVisible(seg5h, W2);
