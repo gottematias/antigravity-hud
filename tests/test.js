@@ -21,7 +21,8 @@ const {
   resolveModelAndReasoning,
   resolveAccount,
   resolveSessionTiming,
-  resolveSessionKey
+  resolveSessionKey,
+  countActiveSubagents
 } = require('../bin/hud.js');
 
 console.log('Running test suite for Antigravity HUD...');
@@ -669,5 +670,99 @@ try {
   if (fs.existsSync(mergeFile)) fs.unlinkSync(mergeFile);
 }
 console.log('✔ multi-session persistence merge passed');
+
+// 21. Test real Antigravity CLI StatusLineData subagents array, agent, task_count, and agent_state values
+assert.strictEqual(countActiveSubagents({ subagents: [] }), 0);
+assert.strictEqual(
+  countActiveSubagents({
+    subagents: [
+      { name: 'Explorer', role: 'research', model: 'Gemini 4', status: 'running' },
+      { name: 'Reviewer', status: 'completed' }
+    ]
+  }),
+  1,
+  'Only running/active subagents in array must be counted as active'
+);
+assert.strictEqual(
+  countActiveSubagents({
+    subagents: [
+      { name: 'Done 1', status: 'completed' },
+      { name: 'Done 2', status: 'failed' }
+    ]
+  }),
+  0,
+  'Completed/failed subagents must not be counted as active'
+);
+
+// Completed subagents must NOT suppress idle sleep timer
+const completedSubState = { sessions: {} };
+resolveSessionTiming({ session_id: 'done-sub-sess', agent_state: 'working' }, { now: qT0, sessionState: completedSubState, persist: false });
+resolveSessionTiming({ session_id: 'done-sub-sess', agent_state: 'idle' }, { now: qT0 + 10000, sessionState: completedSubState, persist: false });
+const doneSubRender = stripAnsi(render(
+  {
+    session_id: 'done-sub-sess',
+    agent_state: 'idle',
+    subagents: [{ name: 'Worker', status: 'completed' }],
+    terminal_width: 120
+  },
+  { now: qT0 + 100000, sessionState: completedSubState, persist: false }
+));
+assert(doneSubRender.includes('0 subagents (1 done)'), 'Completed subagents must render 0 active with done count');
+assert(doneSubRender.includes('💤 hace 1m'), 'Completed subagents must NOT suppress idle sleep counter');
+
+// Mixed running + completed subagents + task_count + agent.name
+const mixedAgentsPayload = {
+  terminal_width: 120,
+  agent: { name: 'architect' },
+  agent_state: 'tool_use',
+  task_count: 2,
+  subagents: [
+    { name: 'Sub 1', status: 'running' },
+    { name: 'Sub 2', status: 'completed' }
+  ]
+};
+const mixedAgentsOut = render(mixedAgentsPayload);
+const mixedAgentsPlain = stripAnsi(mixedAgentsOut);
+assert(mixedAgentsOut.includes('\x1b[34m🔧 TOOL\x1b[0m'), 'tool_use must render with TOOL icon');
+assert(mixedAgentsPlain.includes('1 subagent (1 done)'), 'Must show active and completed subagents');
+assert(mixedAgentsPlain.includes('2 tasks'), 'Must show background task_count');
+
+// Long agent name + subagents + task_count must preserve Line 2 column alignment
+const longAgentOut = stripAnsi(render({
+  terminal_width: 120,
+  agent: { name: 'very-long-custom-agent-identifier-name' },
+  task_count: 3,
+  subagents: [
+    { name: 'A', status: 'running' },
+    { name: 'B', status: 'running' },
+    { name: 'C', status: 'completed' }
+  ]
+}));
+const baseLine2Pipe = stripAnsi(render(samplePayload)).split('\n')[1].indexOf('│');
+assert.strictEqual(
+  longAgentOut.split('\n')[1].indexOf('│'),
+  baseLine2Pipe,
+  'Line 2 pipe must stay aligned even with long agent name, subagents, and task_count'
+);
+
+// Agent name renders when space permits
+const agentNameOut = stripAnsi(render({ terminal_width: 120, agent: { name: 'reviewer' } }));
+assert(agentNameOut.includes('@reviewer'), 'Line 2 must surface active agent.name when present');
+
+// Extended real agy.exe agent_state values: reviewing, initializing
+for (const { state, expected } of [
+  { state: 'tool_use', expected: '🔧 TOOL' },
+  { state: 'reviewing', expected: '👀 REVIEW' },
+  { state: 'initializing', expected: '⏳ INIT' }
+]) {
+  const rendered = stripAnsi(render({ agent_state: state }));
+  assert(rendered.includes(expected), `Expected state "${state}" to render with "${expected}"`);
+  const t = resolveSessionTiming(
+    { session_id: `state-${state}`, agent_state: state },
+    { now: qT0, sessionState: { sessions: {} }, persist: false }
+  );
+  assert.strictEqual(t.isActive, true, `${state} must be treated as active`);
+}
+console.log('✔ real Antigravity agent/subagent/task telemetry passed');
 
 console.log('\nAll tests passed successfully! 🚀');

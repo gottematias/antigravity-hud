@@ -133,6 +133,9 @@ const ACTIVE_STATES = new Set([
   'executing',
   'running',
   'tool',
+  'tool_use',
+  'reviewing',
+  'initializing',
   'compacting',
   'authenticating',
   'generating',
@@ -147,7 +150,19 @@ const ACTIVE_STATES = new Set([
   'subagents'
 ]);
 
-const ACTIVE_STATE_PREFIX = /^(working|thinking|streaming|executing|running|tool|generating|responding|processing|compacting|authenticating)/;
+const ACTIVE_STATE_PREFIX = /^(working|thinking|streaming|executing|running|tool|reviewing|initializing|generating|responding|processing|compacting|authenticating)/;
+
+const TERMINAL_SUBAGENT_STATES = new Set([
+  'completed',
+  'done',
+  'finished',
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'stopped',
+  'killed'
+]);
 
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 const QUOTA_5H_WINDOW_MS = 5 * 60 * 60 * 1000;
@@ -157,9 +172,80 @@ function normalizeAgentState(rawState) {
   return String(rawState || 'idle').toLowerCase().trim();
 }
 
+/**
+ * Counts active and completed subagents from either the Antigravity CLI array
+ * (`[{ name, role, model, status }]`) or legacy object-map shapes (`{ id: {} }`).
+ */
+function resolveSubagentStats(data) {
+  if (!data || !data.subagents || typeof data.subagents !== 'object') {
+    return { active: 0, completed: 0, total: 0 };
+  }
+  const entries = Array.isArray(data.subagents)
+    ? data.subagents
+    : Object.values(data.subagents);
+
+  let active = 0;
+  let completed = 0;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawStatus = typeof entry.status === 'string' ? entry.status.toLowerCase().trim() : '';
+    if (rawStatus && TERMINAL_SUBAGENT_STATES.has(rawStatus)) {
+      completed += 1;
+    } else {
+      active += 1;
+    }
+  }
+  return { active, completed, total: active + completed };
+}
+
 function countActiveSubagents(data) {
-  if (!data || !data.subagents || typeof data.subagents !== 'object') return 0;
-  return Object.keys(data.subagents).length;
+  return resolveSubagentStats(data).active;
+}
+
+/**
+ * Formats Line 2 Column 1 with active/completed subagents, background tasks,
+ * and active custom agent name while staying within maxWidth.
+ */
+function formatSubagentsSegment(data, maxWidth) {
+  const { active, completed } = resolveSubagentStats(data);
+  const taskCount = Math.max(0, Math.floor(firstNumber(data?.task_count)));
+  const agentName = typeof data?.agent?.name === 'string' ? data.agent.name.trim() : '';
+
+  const countLabel = active === 1 ? '1 subagent' : `${active} subagents`;
+  const doneSuffix = completed > 0 ? ` (${completed} done)` : '';
+  let text = `🤖 ${countLabel}${doneSuffix}`;
+  if (text.length > maxWidth) {
+    text = `🤖 ${countLabel}`;
+  }
+
+  if (taskCount > 0) {
+    const taskSuffix = ` · ${taskCount} ${taskCount === 1 ? 'task' : 'tasks'}`;
+    const shortTaskSuffix = ` · ${taskCount}t`;
+    if (text.length + taskSuffix.length <= maxWidth) {
+      text += taskSuffix;
+    } else if (text.length + shortTaskSuffix.length <= maxWidth) {
+      text += shortTaskSuffix;
+    }
+  }
+
+  if (agentName) {
+    const prefix = ' · @';
+    const remaining = maxWidth - text.length - prefix.length;
+    if (remaining >= 4) {
+      const clipped = agentName.length > remaining
+        ? `${agentName.slice(0, remaining - 1)}…`
+        : agentName;
+      text += `${prefix}${clipped}`;
+    }
+  }
+
+  if (active > 0 || taskCount > 0) {
+    return `${BLUE}${text}${RESET}`;
+  }
+  if (completed > 0 || agentName) {
+    return `${CYAN}${text}${RESET}`;
+  }
+  return `${GRAY}${text}${RESET}`;
 }
 
 function isAgentActive(normalizedState, data) {
@@ -573,6 +659,9 @@ function render(data, options = {}) {
     running: `${BLUE}⚙ RUNNING${RESET}`,
     working: `${BLUE}● WORKING${RESET}`,
     tool: `${BLUE}🔧 TOOL${RESET}`,
+    tool_use: `${BLUE}🔧 TOOL${RESET}`,
+    reviewing: `${YELLOW}👀 REVIEW${RESET}`,
+    initializing: `${CYAN}⏳ INIT${RESET}`,
     compacting: `${CYAN}📦 COMPACTING${RESET}`,
     authenticating: `${YELLOW}🔑 AUTH${RESET}`,
     error: `${RED}❌ ERROR${RESET}`
@@ -609,14 +698,7 @@ function render(data, options = {}) {
   const line1 = `${GRAY}┌─ ${RESET}${l1_c1} ${GRAY}│${RESET} ${l1_c2} ${GRAY}│${RESET} ${l1_c3}`;
 
   // --- LINE 2: SUBAGENTS, TOKENS (CENTERED DIVIDER) & CACHE ---
-  let subagentsCount = 0;
-  if (data.subagents && typeof data.subagents === 'object') {
-    subagentsCount = Object.keys(data.subagents).length;
-  }
-  const rawSubLabel = subagentsCount === 1 ? '1 subagent' : `${subagentsCount} subagents`;
-  const segSubagents = subagentsCount > 0
-    ? `${BLUE}🤖 ${rawSubLabel}${RESET}`
-    : `${GRAY}🤖 ${rawSubLabel}${RESET}`;
+  const segSubagents = formatSubagentsSegment(data, W1);
 
   const ctx = data.context_window || {};
   const tokens = data.tokens || data.token_usage || {};
@@ -734,6 +816,8 @@ if (typeof module !== 'undefined' && module.exports) {
     resolveModelAndReasoning,
     resolveSessionTiming,
     resolveSessionKey,
+    resolveSubagentStats,
+    countActiveSubagents,
     stripAnsi,
     padVisible
   };
