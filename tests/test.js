@@ -1,4 +1,17 @@
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// Isolate tests from the user's live HUD session state file
+const TEST_SESSION_FILE = path.join(os.tmpdir(), `antigravity-hud-test-${process.pid}-${Date.now()}.json`);
+process.env.AGY_HUD_SESSION_FILE = TEST_SESSION_FILE;
+process.on('exit', () => {
+  try {
+    if (fs.existsSync(TEST_SESSION_FILE)) fs.unlinkSync(TEST_SESSION_FILE);
+  } catch (_) {}
+});
+
 const {
   render,
   makeBar,
@@ -8,7 +21,8 @@ const {
   resolveModelAndReasoning,
   resolveAccount,
   resolveSessionTiming,
-  resolveSessionKey
+  resolveSessionKey,
+  countActiveSubagents
 } = require('../bin/hud.js');
 
 console.log('Running test suite for Antigravity HUD...');
@@ -497,5 +511,258 @@ const compactTiming = resolveSessionTiming(
 );
 assert.strictEqual(compactTiming.sessionElapsedSec, 120, 'Compaction must not reset sessionStartTime when session_id is present');
 console.log('✔ compaction token drops preserve session duration passed');
+
+// 18. Test 5h/weekly quota reset timer resilience against transient missing fields or omitted quota
+const quotaState = { sessions: {}, quotas: {} };
+const qT0 = 1700000000000;
+
+const qRender1 = stripAnsi(render(
+  {
+    session_id: 'q-sess',
+    user: { email: 'quota-test@example.com' },
+    agent_state: 'idle',
+    terminal_width: 120,
+    quota: {
+      'gemini-5h': { remaining_fraction: 0.70, reset_in_seconds: 5400 },
+      'gemini-weekly': { remaining_fraction: 0.50, reset_in_seconds: 172800 }
+    }
+  },
+  { now: qT0, sessionState: quotaState, persist: false }
+));
+assert(qRender1.includes('5h:  30%'), 'Initial 5h usage should be 30%');
+assert(qRender1.includes('↻  1h 30m'), 'Initial 5h reset should be 1h 30m');
+
+// Tick 2: CLI transiently omits quota object -> must keep cached 5h usage & decremented countdown
+const qRender2 = stripAnsi(render(
+  {
+    session_id: 'q-sess',
+    user: { email: 'quota-test@example.com' },
+    agent_state: 'working',
+    terminal_width: 120
+  },
+  { now: qT0 + 120000, sessionState: quotaState, persist: false }
+));
+assert(qRender2.includes('5h:  30%'), 'Transient missing quota must preserve 5h percentage');
+assert(qRender2.includes('↻  1h 28m'), 'Transient missing quota must continue 5h reset countdown');
+assert(qRender2.includes('Wk:  50%'), 'Transient missing quota must preserve weekly percentage');
+
+// Tick 3: remaining_fraction is null/omitted while reset_in_seconds is provided -> reset countdown still renders
+const qRender3 = stripAnsi(render(
+  {
+    session_id: 'q-sess',
+    user: { email: 'quota-test@example.com' },
+    agent_state: 'idle',
+    terminal_width: 120,
+    quota: {
+      'gemini-5h': { remaining_fraction: null, reset_in_seconds: 5220 }
+    }
+  },
+  { now: qT0 + 180000, sessionState: quotaState, persist: false }
+));
+assert(qRender3.includes('↻  1h 27m'), 'Missing remaining_fraction must not hide reset_in_seconds');
+
+// Tick 4: 5h still has usage (35%) but reset_in_seconds transiently arrives as 0 -> keep cached countdown
+const qRender4 = stripAnsi(render(
+  {
+    session_id: 'q-sess',
+    user: { email: 'quota-test@example.com' },
+    agent_state: 'idle',
+    terminal_width: 120,
+    quota: {
+      'gemini-5h': { remaining_fraction: 0.65, reset_in_seconds: 0 }
+    }
+  },
+  { now: qT0 + 240000, sessionState: quotaState, persist: false }
+));
+assert(qRender4.includes('5h:  35%'), 'Updated usage must render');
+assert(qRender4.includes('↻  1h 26m'), 'Transient 0 reset_in_seconds with active usage must fall back to cached countdown');
+
+// Tick 5: Window genuinely resets (remaining_fraction = 1, reset_in_seconds = 0) -> clears reset timer
+const qRender5 = stripAnsi(render(
+  {
+    session_id: 'q-sess',
+    user: { email: 'quota-test@example.com' },
+    agent_state: 'idle',
+    terminal_width: 120,
+    quota: {
+      'gemini-5h': { remaining_fraction: 1, reset_in_seconds: 0 }
+    }
+  },
+  { now: qT0 + 300000, sessionState: quotaState, persist: false }
+));
+assert(qRender5.includes('5h:   0%'), 'Genuine reset must show 0% used');
+assert(!qRender5.includes('1h 25m'), 'Genuine reset must clear previous 5h countdown');
+
+// Tick 6: Alternate bucket key + reset_at ISO timestamp
+const qRender6 = stripAnsi(render(
+  {
+    session_id: 'q-sess-alt',
+    user: { email: 'alt-quota@example.com' },
+    agent_state: 'idle',
+    terminal_width: 120,
+    quota: {
+      'claude-5h': { remaining_fraction: 0.8, reset_at: new Date(qT0 + 3600 * 1000).toISOString() }
+    }
+  },
+  { now: qT0, sessionState: quotaState, persist: false }
+));
+assert(qRender6.includes('5h:  20%') && qRender6.includes('↻   1h 0m'), 'Alternate 5h key and reset_at ISO timestamp must render');
+console.log('✔ 5h and weekly quota reset timer resilience passed');
+
+// 19. Test active subagents, extended active states, and token progress suppress sleep counter
+const activeEdgeState = { sessions: {} };
+// First become active, then go idle for 90s so sleep counter starts
+resolveSessionTiming({ session_id: 'edge-sess', agent_state: 'working' }, { now: qT0, sessionState: activeEdgeState, persist: false });
+resolveSessionTiming({ session_id: 'edge-sess', agent_state: 'idle' }, { now: qT0 + 10000, sessionState: activeEdgeState, persist: false });
+const edgeIdle = stripAnsi(render(
+  { session_id: 'edge-sess', agent_state: 'idle', terminal_width: 120 },
+  { now: qT0 + 100000, sessionState: activeEdgeState, persist: false }
+));
+assert(edgeIdle.includes('💤 hace 1m'), 'Precondition: idle after turn must show sleep counter');
+
+// 19a: Subagents active while main agent_state is idle must hide sleep counter
+const edgeSubagents = stripAnsi(render(
+  { session_id: 'edge-sess', agent_state: 'idle', subagents: { a1: {} }, terminal_width: 120 },
+  { now: qT0 + 110000, sessionState: activeEdgeState, persist: false }
+));
+assert(!edgeSubagents.includes('💤 hace'), 'Active subagents must suppress sleep counter');
+
+// 19b: Extended active state variants (e.g. generating, working...) must be treated as active
+const edgeVariant = stripAnsi(render(
+  { session_id: 'edge-sess', agent_state: 'generating', terminal_width: 120 },
+  { now: qT0 + 120000, sessionState: activeEdgeState, persist: false }
+));
+assert(!edgeVariant.includes('💤 hace'), 'Extended active state "generating" must suppress sleep counter');
+
+const edgeWorkingVariant = stripAnsi(render(
+  { session_id: 'edge-sess', agent_state: 'working...', terminal_width: 120 },
+  { now: qT0 + 125000, sessionState: activeEdgeState, persist: false }
+));
+assert(!edgeWorkingVariant.includes('💤 hace'), 'Variant "working..." must suppress sleep counter');
+
+// 19c: Token growth during idle resets inactivity timer
+const tokState = { sessions: {} };
+resolveSessionTiming(
+  { session_id: 'tok-sess', agent_state: 'working', context_window: { total_input_tokens: 1000, total_output_tokens: 100 } },
+  { now: qT0, sessionState: tokState, persist: false }
+);
+resolveSessionTiming(
+  { session_id: 'tok-sess', agent_state: 'idle', context_window: { total_input_tokens: 1000, total_output_tokens: 100 } },
+  { now: qT0 + 10000, sessionState: tokState, persist: false }
+);
+const tokGrowth = resolveSessionTiming(
+  { session_id: 'tok-sess', agent_state: 'idle', context_window: { total_input_tokens: 2500, total_output_tokens: 250 } },
+  { now: qT0 + 100000, sessionState: tokState, persist: false }
+);
+assert.strictEqual(tokGrowth.idleElapsedSec, 0, 'Token progress must reset idleElapsedSec');
+console.log('✔ active subagents, state variants, and token progress sleep suppression passed');
+
+// 20. Test concurrent session persistence merge preserves sibling sessions
+const mergeFile = path.join(os.tmpdir(), `antigravity-hud-merge-${process.pid}-${Date.now()}.json`);
+try {
+  render({ session_id: 'sess-1', agent_state: 'working' }, { now: qT0, stateFile: mergeFile });
+  render({ session_id: 'sess-2', agent_state: 'idle' }, { now: qT0 + 1000, stateFile: mergeFile });
+  const persisted = JSON.parse(fs.readFileSync(mergeFile, 'utf8'));
+  assert(persisted.sessions['sess-1'], 'Session 1 must remain persisted');
+  assert(persisted.sessions['sess-2'], 'Session 2 must be persisted');
+  assert.strictEqual(persisted.sessions['sess-1'].lastState, 'working');
+} finally {
+  if (fs.existsSync(mergeFile)) fs.unlinkSync(mergeFile);
+}
+console.log('✔ multi-session persistence merge passed');
+
+// 21. Test real Antigravity CLI StatusLineData subagents array, agent, task_count, and agent_state values
+assert.strictEqual(countActiveSubagents({ subagents: [] }), 0);
+assert.strictEqual(
+  countActiveSubagents({
+    subagents: [
+      { name: 'Explorer', role: 'research', model: 'Gemini 4', status: 'running' },
+      { name: 'Reviewer', status: 'completed' }
+    ]
+  }),
+  1,
+  'Only running/active subagents in array must be counted as active'
+);
+assert.strictEqual(
+  countActiveSubagents({
+    subagents: [
+      { name: 'Done 1', status: 'completed' },
+      { name: 'Done 2', status: 'failed' }
+    ]
+  }),
+  0,
+  'Completed/failed subagents must not be counted as active'
+);
+
+// Completed subagents must NOT suppress idle sleep timer
+const completedSubState = { sessions: {} };
+resolveSessionTiming({ session_id: 'done-sub-sess', agent_state: 'working' }, { now: qT0, sessionState: completedSubState, persist: false });
+resolveSessionTiming({ session_id: 'done-sub-sess', agent_state: 'idle' }, { now: qT0 + 10000, sessionState: completedSubState, persist: false });
+const doneSubRender = stripAnsi(render(
+  {
+    session_id: 'done-sub-sess',
+    agent_state: 'idle',
+    subagents: [{ name: 'Worker', status: 'completed' }],
+    terminal_width: 120
+  },
+  { now: qT0 + 100000, sessionState: completedSubState, persist: false }
+));
+assert(doneSubRender.includes('0 subagents (1 done)'), 'Completed subagents must render 0 active with done count');
+assert(doneSubRender.includes('💤 hace 1m'), 'Completed subagents must NOT suppress idle sleep counter');
+
+// Mixed running + completed subagents + task_count + agent.name
+const mixedAgentsPayload = {
+  terminal_width: 120,
+  agent: { name: 'architect' },
+  agent_state: 'tool_use',
+  task_count: 2,
+  subagents: [
+    { name: 'Sub 1', status: 'running' },
+    { name: 'Sub 2', status: 'completed' }
+  ]
+};
+const mixedAgentsOut = render(mixedAgentsPayload);
+const mixedAgentsPlain = stripAnsi(mixedAgentsOut);
+assert(mixedAgentsOut.includes('\x1b[34m🔧 TOOL\x1b[0m'), 'tool_use must render with TOOL icon');
+assert(mixedAgentsPlain.includes('1 subagent (1 done)'), 'Must show active and completed subagents');
+assert(mixedAgentsPlain.includes('2 tasks'), 'Must show background task_count');
+
+// Long agent name + subagents + task_count must preserve Line 2 column alignment
+const longAgentOut = stripAnsi(render({
+  terminal_width: 120,
+  agent: { name: 'very-long-custom-agent-identifier-name' },
+  task_count: 3,
+  subagents: [
+    { name: 'A', status: 'running' },
+    { name: 'B', status: 'running' },
+    { name: 'C', status: 'completed' }
+  ]
+}));
+const baseLine2Pipe = stripAnsi(render(samplePayload)).split('\n')[1].indexOf('│');
+assert.strictEqual(
+  longAgentOut.split('\n')[1].indexOf('│'),
+  baseLine2Pipe,
+  'Line 2 pipe must stay aligned even with long agent name, subagents, and task_count'
+);
+
+// Agent name renders when space permits
+const agentNameOut = stripAnsi(render({ terminal_width: 120, agent: { name: 'reviewer' } }));
+assert(agentNameOut.includes('@reviewer'), 'Line 2 must surface active agent.name when present');
+
+// Extended real agy.exe agent_state values: reviewing, initializing
+for (const { state, expected } of [
+  { state: 'tool_use', expected: '🔧 TOOL' },
+  { state: 'reviewing', expected: '👀 REVIEW' },
+  { state: 'initializing', expected: '⏳ INIT' }
+]) {
+  const rendered = stripAnsi(render({ agent_state: state }));
+  assert(rendered.includes(expected), `Expected state "${state}" to render with "${expected}"`);
+  const t = resolveSessionTiming(
+    { session_id: `state-${state}`, agent_state: state },
+    { now: qT0, sessionState: { sessions: {} }, persist: false }
+  );
+  assert.strictEqual(t.isActive, true, `${state} must be treated as active`);
+}
+console.log('✔ real Antigravity agent/subagent/task telemetry passed');
 
 console.log('\nAll tests passed successfully! 🚀');
