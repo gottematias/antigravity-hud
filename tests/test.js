@@ -16,10 +16,12 @@ const {
   render,
   makeBar,
   formatTokens,
+  formatLimitTokens,
   formatResetDuration,
   formatElapsedDuration,
   resolveModelAndReasoning,
   resolveAccount,
+  resolveContextWindow,
   resolveSessionTiming,
   resolveSessionKey,
   countActiveSubagents
@@ -209,6 +211,41 @@ assert(/In:\s+79\.5k/.test(mixedOutput) && /Out:\s+7\.0k/.test(mixedOutput), 'co
 const noCache = JSON.parse(JSON.stringify(realPayload));
 noCache.context_window.current_usage = { input_tokens: 100, output_tokens: 5 };
 assert(/Cache:\s+0/.test(stripAnsi(render(noCache))), 'missing cache_read_input_tokens must render Cache: 0');
+
+// Effective context limit alignment: Orchestrator reports 1M nominal window while computing used_percentage against 512k
+const orchestratorPayload = JSON.parse(JSON.stringify(realPayload));
+orchestratorPayload.model = { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' };
+orchestratorPayload.context_window.total_input_tokens = 86064;
+orchestratorPayload.context_window.context_window_size = 1048576;
+orchestratorPayload.context_window.used_percentage = 16.809375;
+const orchestratorOutput = stripAnsi(render(orchestratorPayload));
+assert(/Ctx:\s+86\.1k\/\s*512k\s+\(\s*16\.8%\)/.test(orchestratorOutput), 'Orchestrator effective 512k limit must match used_percentage');
+
+// High-usage Orchestrator payload preserves warning bar % and Line 3 column alignment
+const highOrchestrator = JSON.parse(JSON.stringify(orchestratorPayload));
+highOrchestrator.context_window.total_input_tokens = 437700;
+highOrchestrator.context_window.used_percentage = 85.5;
+const highOrchOutput = stripAnsi(render(highOrchestrator));
+assert(/Ctx:\s+437\.7k\/\s*512k\s+\(\s*85\.5%\)/.test(highOrchOutput), 'High-usage Orchestrator must show 437.7k/ 512k ( 85.5%)');
+assert.strictEqual(
+  highOrchOutput.split('\n')[2].indexOf('│'),
+  realOutput.split('\n')[2].indexOf('│'),
+  'Effective 512k denominator must preserve Line 3 pipe 1 alignment'
+);
+
+// Low-token rounded percentage must not override the nominal 1.0M denominator
+const lowRounded = resolveContextWindow({
+  total_input_tokens: 5000,
+  context_window_size: 1048576,
+  used_percentage: 1
+});
+assert.strictEqual(lowRounded.limitTokens, 1048576, 'Low-token rounded percentage (<1% diff) must keep nominal limit');
+assert.strictEqual(formatLimitTokens(512000), '512k');
+assert.strictEqual(formatLimitTokens(1048576), '1.0M');
+
+// Aligned used_percentage keeps nominal 1.0M denominator
+const alignedWindow = resolveContextWindow(realPayload.context_window);
+assert.strictEqual(alignedWindow.limitTokens, 1048576, 'Aligned used_percentage must keep 1.0M nominal limit');
 
 console.log('✔ render real Antigravity payload passed');
 
