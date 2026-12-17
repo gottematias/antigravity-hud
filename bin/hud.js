@@ -80,6 +80,18 @@ function formatTokens(count) {
 }
 
 /**
+ * Formats context window limit tokens compactly so denominators fit column width
+ * (e.g. 1048576 -> 1.0M, 512000 -> 512k, 64000 -> 64.0k).
+ */
+function formatLimitTokens(count) {
+  const n = Number(count) || 0;
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 100000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return `${n}`;
+}
+
+/**
  * Returns the first candidate that is a usable number, skipping null/undefined/''/NaN.
  * Unlike `??`, an explicit null or empty value falls through to the next candidate.
  */
@@ -617,6 +629,38 @@ function resolveModelAndReasoning(data) {
 }
 
 /**
+ * Resolves context window current tokens, effective limit, and usage percentage.
+ * Preserves CLI-reported used_percentage as the authoritative warning metric, and
+ * derives the effective limit when used_percentage materially diverges from
+ * context_window_size (e.g. Orchestrator computing % against a 512k ceiling while
+ * reporting a 1M nominal window).
+ */
+function resolveContextWindow(ctx = {}) {
+  const currentTokens = firstNumber(ctx.total_input_tokens, ctx.current);
+  const nominalLimit = firstNumber(ctx.context_window_size, ctx.limit) || 1048576;
+  const reportedPct = [ctx.used_percentage, ctx.percentage].find(
+    (p) => typeof p === 'number' && Number.isFinite(p)
+  );
+
+  if (reportedPct === undefined) {
+    const ctxPct = nominalLimit > 0 ? (currentTokens / nominalLimit) * 100 : 0;
+    return { currentTokens, limitTokens: nominalLimit, ctxPct };
+  }
+
+  let limitTokens = nominalLimit;
+  if (currentTokens > 0 && reportedPct > 0 && nominalLimit > 0) {
+    const nominalPct = (currentTokens / nominalLimit) * 100;
+    const impliedLimit = Math.round(currentTokens / (reportedPct / 100));
+    const relDiff = Math.abs(impliedLimit - nominalLimit) / nominalLimit;
+    if (Math.abs(reportedPct - nominalPct) >= 1 && relDiff > 0.05 && impliedLimit >= 1000) {
+      limitTokens = impliedLimit;
+    }
+  }
+
+  return { currentTokens, limitTokens, ctxPct: reportedPct };
+}
+
+/**
  * Main Statusline Renderer (3-Line Grid Architecture)
  */
 function render(data, options = {}) {
@@ -729,15 +773,10 @@ function render(data, options = {}) {
   const line2 = `${GRAY}├─ ${RESET}${l2_c1} ${GRAY}│${RESET} ${l2_c2} ${GRAY}│${RESET} ${l2_c3}`;
 
   // --- LINE 3: CONTEXT WINDOW, 5H QUOTA & WEEKLY QUOTA ---
-  const currentTokens = firstNumber(ctx.total_input_tokens, ctx.current);
-  const limitTokens = firstNumber(ctx.context_window_size, ctx.limit) || 1048576;
-  const reportedPct = [ctx.used_percentage, ctx.percentage].find((p) => typeof p === 'number');
-  const ctxPct = reportedPct !== undefined
-    ? reportedPct
-    : (limitTokens > 0 ? (currentTokens / limitTokens) * 100 : 0);
+  const { currentTokens, limitTokens, ctxPct } = resolveContextWindow(ctx);
 
   const curTokFormatted = formatTokens(currentTokens).padStart(6);
-  const limTokFormatted = formatTokens(limitTokens).padStart(5);
+  const limTokFormatted = formatLimitTokens(limitTokens).padStart(5);
   const pctCtxFormatted = `${ctxPct.toFixed(1).padStart(5)}%`;
   const segContext = `${CYAN}Ctx:${RESET} ${curTokFormatted}/${limTokFormatted} (${pctCtxFormatted}) [${makeBar(ctxPct, barLen)}]`;
 
@@ -810,9 +849,11 @@ if (typeof module !== 'undefined' && module.exports) {
     render,
     makeBar,
     formatTokens,
+    formatLimitTokens,
     formatResetDuration,
     formatElapsedDuration,
     resolveAccount,
+    resolveContextWindow,
     resolveModelAndReasoning,
     resolveSessionTiming,
     resolveSessionKey,
