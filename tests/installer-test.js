@@ -112,6 +112,94 @@ try {
   assert.strictEqual(fs.readFileSync(mockSettingsPath, 'utf-8'), '{ not json', 'Corrupted settings must be left untouched');
   console.log('✔ Corrupted settings protection verified');
 
+  // 9. Paths containing spaces must be quoted in statusLine.command and still uninstall cleanly
+  console.log('Testing path with spaces quoting...');
+  const spacedRoot = path.join(tempDir, 'dir with spaces');
+  const spacedScripts = path.join(spacedRoot, 'scripts');
+  const spacedBin = path.join(spacedRoot, 'bin');
+  const spacedSettingsPath = path.join(tempDir, 'spaced-settings.json');
+  fs.mkdirSync(spacedScripts, { recursive: true });
+  fs.mkdirSync(spacedBin, { recursive: true });
+  const spacedInstallScript = path.join(spacedScripts, 'install.js');
+  const launcherName = process.platform === 'win32' ? 'hud.cmd' : 'hud.sh';
+  const spacedLauncher = path.join(spacedBin, launcherName);
+  fs.copyFileSync(installScript, spacedInstallScript);
+  fs.copyFileSync(path.resolve(__dirname, '..', 'bin', launcherName), spacedLauncher);
+  fs.writeFileSync(spacedSettingsPath, '{}', 'utf-8');
+
+  const runSpacedInstaller = (args) => execFileSync('node', [spacedInstallScript, ...args], {
+    env: { ...process.env, AGY_SETTINGS_PATH: spacedSettingsPath },
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  runSpacedInstaller([]);
+  const spacedInstalled = JSON.parse(fs.readFileSync(spacedSettingsPath, 'utf-8'));
+  assert.strictEqual(
+    spacedInstalled.statusLine.command,
+    `"${spacedLauncher}"`,
+    'statusLine.command must be wrapped in double quotes when path contains spaces'
+  );
+
+  runSpacedInstaller(['--uninstall']);
+  const spacedUninstalled = JSON.parse(fs.readFileSync(spacedSettingsPath, 'utf-8'));
+  assert.strictEqual(
+    spacedUninstalled.statusLine,
+    undefined,
+    'Uninstall must remove quoted statusLine.command owned by this HUD'
+  );
+
+  // Legacy unquoted path with spaces must also be recognized on uninstall
+  fs.writeFileSync(
+    spacedSettingsPath,
+    JSON.stringify({ statusLine: { type: 'command', command: spacedLauncher } }, null, 2),
+    'utf-8'
+  );
+  runSpacedInstaller(['--uninstall']);
+  const legacyUninstalled = JSON.parse(fs.readFileSync(spacedSettingsPath, 'utf-8'));
+  assert.strictEqual(
+    legacyUninstalled.statusLine,
+    undefined,
+    'Uninstall must still remove legacy unquoted statusLine.command owned by this HUD'
+  );
+  console.log('✔ Path with spaces quoting verified');
+
+  // 10. Paths without spaces must remain unquoted (backwards-compatible)
+  console.log('Testing path without spaces remains unquoted...');
+  const plainRoot = path.join(tempDir, 'plain-dir');
+  const plainScripts = path.join(plainRoot, 'scripts');
+  const plainBin = path.join(plainRoot, 'bin');
+  const plainSettingsPath = path.join(tempDir, 'plain-settings.json');
+  fs.mkdirSync(plainScripts, { recursive: true });
+  fs.mkdirSync(plainBin, { recursive: true });
+  const plainInstallScript = path.join(plainScripts, 'install.js');
+  const plainLauncher = path.join(plainBin, launcherName);
+  fs.copyFileSync(installScript, plainInstallScript);
+  fs.copyFileSync(path.resolve(__dirname, '..', 'bin', launcherName), plainLauncher);
+  fs.writeFileSync(plainSettingsPath, '{}', 'utf-8');
+
+  execFileSync('node', [plainInstallScript], {
+    env: { ...process.env, AGY_SETTINGS_PATH: plainSettingsPath },
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  const plainInstalled = JSON.parse(fs.readFileSync(plainSettingsPath, 'utf-8'));
+  if (!/\s/.test(plainLauncher)) {
+    assert.strictEqual(
+      plainInstalled.statusLine.command,
+      plainLauncher,
+      'statusLine.command must stay unquoted when path has no spaces'
+    );
+    console.log('✔ Unquoted path without spaces verified');
+  } else {
+    assert.strictEqual(
+      plainInstalled.statusLine.command,
+      `"${plainLauncher}"`,
+      'statusLine.command must be quoted when tempDir itself contains spaces'
+    );
+    console.log('✔ Path with spaces (from tempDir) quoted verified');
+  }
+
 } finally {
   // Cleanup
   fs.rmSync(tempDir, { recursive: true, force: true });
