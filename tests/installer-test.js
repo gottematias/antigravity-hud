@@ -6,7 +6,7 @@ const { execFileSync } = require('child_process');
 
 console.log('Running installer test suite...');
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-test-'));
+const tempDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-test-')));
 const mockSettingsPath = path.join(tempDir, 'settings.json');
 const installScript = path.resolve(__dirname, '..', 'scripts', 'install.js');
 
