@@ -60,13 +60,29 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+function stripOuterQuotes(value) {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function formatStatusLineCommand(launcherPath) {
+  const unquoted = stripOuterQuotes(launcherPath);
+  return /\s/.test(unquoted) ? `"${unquoted}"` : unquoted;
+}
+
 function isHudLauncher(command) {
   if (typeof command !== 'string') return false;
+  const unquoted = stripOuterQuotes(command);
+  if (!unquoted) return false;
   const normalize = (p) => {
     const resolved = path.resolve(p);
     return isWindows ? resolved.toLowerCase() : resolved;
   };
-  return normalize(command) === normalize(getLauncherPath());
+  return normalize(unquoted) === normalize(getLauncherPath());
 }
 
 function install() {
@@ -112,17 +128,18 @@ function install() {
   }
 
   // Configure statusLine
+  const statusLineCommand = formatStatusLineCommand(launcherPath);
   const updatedSettings = {
     ...settings,
     statusLine: {
       type: 'command',
-      command: launcherPath
+      command: statusLineCommand
     }
   };
 
   writeJsonAtomic(settingsPath, updatedSettings);
   console.log('\nSUCCESS! Antigravity HUD successfully installed.');
-  console.log(`\nActive statusLine command set to:\n  ${launcherPath}\n`);
+  console.log(`\nActive statusLine command set to:\n  ${statusLineCommand}\n`);
   console.log('You can also toggle or test it inside Antigravity CLI with:');
   console.log(`  /statusline "${launcherPath}"\n`);
 }
